@@ -3,13 +3,23 @@ using System.Net;
 using System.Net.WebSockets;
 
 var builder = WebApplication.CreateBuilder(args);
+var seedPeers = new List<string> {
+    "ws://localhost:5001/ws", 
+    "ws://localhost:5002/ws"
+};
 
 byte[] difficulty = new byte[] { 0x00, 0x00 }; //wymagam dwóch zer na pocz¹tku
 var genesisBlock = new Block(System.Text.Encoding.UTF8.GetBytes("Genesis Block Data"));
 var localChain = new BlockChain(difficulty, genesisBlock);
-var nodePort = builder.Configuration.GetValue<int>("Port", 5000); // Pobierz port z konfiguracji lub u¿yj 5000
+
+int nodePort = 5000;
+if (args.Length > 0 && int.TryParse(args[0], out int parsedPort))
+{
+    nodePort = parsedPort;
+}
 var myNode = new BuildingBlocks.Model.Node(localChain, nodePort);
 // Add services to the container.
+builder.WebHost.UseUrls($"http://localhost:{nodePort}");
 builder.Services.AddSingleton(myNode); // Dodanie obiektu Node jako Singleton, aby by³ dostêpny w ca³ej aplikacji
 var app = builder.Build();
 app.UseWebSockets();
@@ -38,6 +48,12 @@ app.Use(async (context, next) =>
 
 app.UseHttpsRedirection();
 
-app.Run();
+var appTask = app.RunAsync();
 
 
+await myNode.BootstrapNetwork(seedPeers);
+
+Console.WriteLine($"Wêze³ uruchomiony na porcie {nodePort}. Naciœnij Enter, aby zakoñczyæ.");
+Console.ReadLine();
+
+await appTask;

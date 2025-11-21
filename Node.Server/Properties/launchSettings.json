@@ -12,6 +12,7 @@
     },
     "https": {
       "commandName": "Project",
+      "commandLineArgs": "5000",
       "launchBrowser": true,
       "launchUrl": "weatherforecast",
       "environmentVariables": {

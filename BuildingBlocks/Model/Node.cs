@@ -33,7 +33,7 @@ public partial class Node
 
     public async Task ConnectToPeer(string peerUri)
     {
-        using var client = new ClientWebSocket();
+        var client = new ClientWebSocket();
         try
         {
             Uri uri = new Uri(peerUri);
