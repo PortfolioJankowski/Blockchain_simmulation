@@ -20,7 +20,6 @@ public partial class Node
         Id = Guid.NewGuid();
         LocalChain = chain ?? throw new ArgumentNullException(nameof(chain));
         ActivePeerConnections = new ConcurrentDictionary<string, PeerConnection>();
-        WebSocketClient = new ClientWebSocket();
     }
 
     public async Task BootstrapNetwork(IEnumerable<string> seedUris)
@@ -38,18 +37,15 @@ public partial class Node
         {
             Uri uri = new Uri(peerUri);
             await client.ConnectAsync(uri, CancellationToken.None);
-
-            if (WebSocketClient.State == WebSocketState.Open)
-            {
-                Guid peerConnectionId = Guid.NewGuid();
-                var newConnection = new ClientWebSocket();
-                await newConnection.ConnectAsync(uri, CancellationToken.None);
-                var peer = new PeerConnection(peerUri, newConnection);
-                ActivePeerConnections.TryAdd(peerUri, peer);
-                this.WriteNodeMessage($"Pomyślnie połączono z {peerUri} (ID: {peerConnectionId}). Rozpoczynam nasłuchiwanie.");
-                _ = ReceiveLoop(peer); //nasłuchuje w tle dla tego połaczenia
-                await SendMessage(newConnection, MessageType.QUERY_PEERS); //pytam o listę peerów aby rozszerzyć sieć
-            }
+            
+            Guid peerConnectionId = Guid.NewGuid();
+            var newConnection = new ClientWebSocket();
+            await newConnection.ConnectAsync(uri, CancellationToken.None);
+            var peer = new PeerConnection(peerUri, newConnection);
+            ActivePeerConnections.TryAdd(peerUri, peer);
+            this.WriteNodeMessage($"Pomyślnie połączono z {peerUri} (ID: {peerConnectionId}). Rozpoczynam nasłuchiwanie.");
+            _ = ReceiveLoop(peer); //nasłuchuje w tle dla tego połaczenia
+            await SendMessage(newConnection, MessageType.QUERY_PEERS); //pytam o listę peerów aby rozszerzyć sieć
 
         }
         catch (Exception ex) 
