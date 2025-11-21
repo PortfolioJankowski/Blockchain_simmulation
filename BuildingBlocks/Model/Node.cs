@@ -1,61 +1,206 @@
 ﻿using BuildingBlocks.Extensions;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
 
 namespace BuildingBlocks.Model;
 
-public class Node
+public partial class Node
 {
     public Guid Id { get; }
     public BlockChain LocalChain { get; set; }
-    public ConcurrentBag<IPEndPoint> Peers { get; set; }
+    public ConcurrentDictionary<string, PeerConnection> ActivePeerConnections { get; }
+    public ClientWebSocket WebSocketClient { get; }
     private const int DefaultPort = 5000;
 
     public Node(BlockChain chain, int port = DefaultPort)
     {
         Id = Guid.NewGuid();
         LocalChain = chain ?? throw new ArgumentNullException(nameof(chain));
-        Peers = new ConcurrentBag<IPEndPoint>();
-        var localEndPoint = new IPEndPoint(IPAddress.Loopback, port);
-        Peers.Add(localEndPoint);
+        ActivePeerConnections = new ConcurrentDictionary<string, PeerConnection>();
+        WebSocketClient = new ClientWebSocket();
     }
 
-    public void AddPeer(string ipAddress, int port)
+    public async Task BootstrapNetwork(IEnumerable<string> seedUris)
     {
-       if (IPAddress.TryParse(ipAddress, out var ip))
+        foreach (var uri in seedUris)
         {
-            Peers.Add(new IPEndPoint(ip, port));
-            this.WriteNodeMessage($"Added peer: {ipAddress}:{port}");
+            _ = ConnectToPeer(uri); //Fire and Forget
         }
     }
 
-    public async Task BrodcastNewBlock(IBlock newBlock)
+    public async Task ConnectToPeer(string peerUri)
     {
-        var blockJson = System.Text.Json.JsonSerializer.Serialize(newBlock);
-        foreach (var peer in Peers)
+        using var client = new ClientWebSocket();
+        try
         {
-            try
+            Uri uri = new Uri(peerUri);
+            await client.ConnectAsync(uri, CancellationToken.None);
+
+            if (WebSocketClient.State == WebSocketState.Open)
             {
-
+                Guid peerConnectionId = Guid.NewGuid();
+                var newConnection = new ClientWebSocket();
+                await newConnection.ConnectAsync(uri, CancellationToken.None);
+                var peer = new PeerConnection(peerUri, newConnection);
+                ActivePeerConnections.TryAdd(peerUri, peer);
+                this.WriteNodeMessage($"Pomyślnie połączono z {peerUri} (ID: {peerConnectionId}). Rozpoczynam nasłuchiwanie.");
+                _ = ReceiveLoop(peer); //nasłuchuje w tle dla tego połaczenia
+                await SendMessage(newConnection, MessageType.QUERY_PEERS); //pytam o listę peerów aby rozszerzyć sieć
             }
-            catch (Exception ex)
+
+        }
+        catch (Exception ex) 
+        {
+            this.WriteNodeMessage($"Błąd połączenia z {peerUri}: {ex.Message}");
+        }
+    }
+
+    public async Task ReceiveLoop(PeerConnection peer)
+    {
+        var webSocket = peer.WebSocket;
+        var buffer = new byte[1024 * 4];
+        try
+        {
+            while (peer.WebSocket.State == WebSocketState.Open) 
             {
-                this.WriteNodeMessage($"Failed to send block to {peer.Address}:{peer.Port} - {ex.Message}");
+                var result = await peer.WebSocket.ReceiveAsync(new ArraySegment<byte>(buffer),
+                    CancellationToken.None);
+
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    await peer.WebSocket.CloseAsync(
+                        result.CloseStatus.Value,
+                        result.CloseStatusDescription,
+                        CancellationToken.None );
+                    break;
+                };
+
+                if (result.MessageType == WebSocketMessageType.Text)
+                {
+                    var message = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                    await HandleIncomingMessage(message, webSocket);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            this.WriteNodeMessage($"Błąd w pętli odbioru dla {peer.Uri}: {ex.Message}");
+        }
+        finally
+        {
+            // Połączenie zostało przerwane, usuń je z listy za pomocą klucza URI
+            ActivePeerConnections.TryRemove(peer.Uri, out _);
+            this.WriteNodeMessage($"Połączenie z {peer.Uri} zamknięte i usunięte.");
+        }
+    }
+
+    public async Task SendMessage(WebSocket connection, MessageType type, string? data = null)
+    {
+        var msg = new P2PMessage()
+        {
+            Data = data ?? string.Empty,
+            Type = type
+        };
+
+        var msgJson = JsonSerializer.Serialize(msg);
+        var bytes = Encoding.UTF8.GetBytes(msgJson);
+
+        if (connection.State == WebSocketState.Open)
+        {
+            await connection.SendAsync(
+                new ArraySegment<byte>(bytes, 0, bytes.Length),
+                WebSocketMessageType.Text,
+                true,
+                CancellationToken.None);
+        }
+    }
+
+    public async Task BroadcastNewBlock(IBlock newBlock, IEnumerable<WebSocket>? excludeConnections = null)
+    {
+        var blockJson = JsonSerializer.Serialize(newBlock);
+
+        // Lista połączeń do wykluczenia (jeśli jest pusta, to jest pusta lista, a nie null)
+        var excluded = excludeConnections?.ToList() ?? new List<WebSocket>();
+
+        foreach (var connection in ActivePeerConnections.Values)
+        {
+            // Sprawdź, czy dane połączenie NIE znajduje się na liście wykluczonych
+            if (connection.WebSocket.State == WebSocketState.Open && !excluded.Contains(connection.WebSocket))
+            {
+                await SendMessage(connection.WebSocket, MessageType.RESPONSE_BLOCK, blockJson);
             }
         }
     }
 
-    public async Task<bool> ResolveConflicts()
+    public async Task BroadcastQueryChain()
     {
-        BlockChain longestChain = LocalChain;
-        bool newChainFound = false;
-
-        foreach (var peer in Peers)
+        foreach (var connection in ActivePeerConnections.Values)
         {
-            //komunikacja z innymi nodami w celu pobrania ich łańcuchów bloków
-            //wybieram najdłuższy i przyjmuje go jako swojego LocalChain.Items = longestChain.Items;
+            await SendMessage(connection.WebSocket, MessageType.QUERY_CHAIN);
+        }
+    }
+
+    public async Task<bool> ResolveConflicts(BlockChain? receivedChain)
+    {
+        if (receivedChain is null || !receivedChain.Any())
+        {
+            this.WriteNodeMessage("Otrzymany łańcuch jest pusty.");
+            return false;
         }
 
+        if (!receivedChain.IsValid())
+        {
+            this.WriteNodeMessage("Otrzymany łańcuch jest niepoprawny (invalid hash/links).");
+            return false;
+        }
+
+        if (receivedChain.Count > LocalChain.Count)
+        {
+            LocalChain.Items = receivedChain.Items;
+            this.WriteNodeMessage($"Lokalny łańcuch zastąpiony dłuższym (długość: {LocalChain.Count}).");
+            return true;
+        }
+        else
+        {
+            this.WriteNodeMessage($"Odrzucono łańcuch (długość: {receivedChain.Count}). Lokalny jest dłuższy/równy ({LocalChain.Count}).");
+            return false;
+        }
+    }
+
+    public bool TryAddBlock(IBlock? receivedBlock)
+    {
+        if (receivedBlock is null) return false;
+        LocalChain.Add(receivedBlock);
         return true;
+    }
+
+    public async Task HandleIncomingConnection(WebSocket webSocket, IPAddress? remoteIpAddress)
+    {
+        string connectionKey = $"Incoming_{Guid.NewGuid()}";
+
+        // UWAGA: Nie znamy portu, na którym nasłuchuje peer, więc to jest tylko identyfikator, a nie pełny URI do ponownego połączenia.
+        string descriptiveUri = remoteIpAddress != null ? $"ws://{remoteIpAddress}/ws" : connectionKey;
+
+        var peer = new PeerConnection(descriptiveUri, webSocket);
+
+        if (ActivePeerConnections.TryAdd(connectionKey, peer))
+        {
+            this.WriteNodeMessage($"[Serwer] Zaakceptowano nowe połączenie: {connectionKey} od {remoteIpAddress}");
+
+            // Po akceptacji połączenia, prosimy peera o jego najnowszy blok i listę peerów
+            await SendMessage(webSocket, MessageType.QUERY_LATEST);
+            await SendMessage(webSocket, MessageType.QUERY_PEERS);
+
+            // Rozpoczęcie pętli odbioru
+            await ReceiveLoop(peer);
+        }
+        else
+        {
+            // Jeśli z jakiegoś powodu dodanie nie powiodło się, zamknij połączenie
+            await webSocket.CloseAsync(WebSocketCloseStatus.ProtocolError, "Could not register connection.", CancellationToken.None);
+        }
     }
 }
