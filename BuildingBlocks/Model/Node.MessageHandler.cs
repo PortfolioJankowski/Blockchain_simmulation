@@ -1,4 +1,5 @@
-﻿using System.Net.WebSockets;
+﻿using BuildingBlocks.Extensions;
+using System.Net.WebSockets;
 using System.Text.Json;
 
 namespace BuildingBlocks.Model;
@@ -70,6 +71,15 @@ public partial class Node
                             _ = ConnectToPeer(peerUri); // Spróbuj się połączyć z nowym URI
                         }
                     }
+                }
+                break;
+            case MessageType.NEW_TRANSACTION:
+                var receivedTransaction = System.Text.Json.JsonSerializer.Deserialize<Transaction>(p2pMessage.Data);
+                bool wasAdded = AddTransaction(receivedTransaction!);
+                if (wasAdded)
+                {
+                    this.WriteNodeMessage("Otrzymano i dodano nową transakcję z peera.");
+                    await BroadcastNewTransaction(receivedTransaction!);
                 }
                 break;
         }

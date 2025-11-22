@@ -12,8 +12,11 @@ public partial class Node
     public Guid Id { get; }
     public BlockChain LocalChain { get; set; }
     public ConcurrentDictionary<string, PeerConnection> ActivePeerConnections { get; }
+    public List<ITransaction> PendingTransactions { get; } = new List<ITransaction>();
     public ClientWebSocket WebSocketClient { get; }
+
     private const int DefaultPort = 5000;
+    private readonly object _mempoolLock = new object();
 
     public Node(BlockChain chain, int port = DefaultPort)
     {
@@ -37,15 +40,13 @@ public partial class Node
         {
             Uri uri = new Uri(peerUri);
             await client.ConnectAsync(uri, CancellationToken.None);
-            
             Guid peerConnectionId = Guid.NewGuid();
-            var newConnection = new ClientWebSocket();
-            await newConnection.ConnectAsync(uri, CancellationToken.None);
-            var peer = new PeerConnection(peerUri, newConnection);
+            var peer = new PeerConnection(peerUri, client);
             ActivePeerConnections.TryAdd(peerUri, peer);
             this.WriteNodeMessage($"Pomyślnie połączono z {peerUri} (ID: {peerConnectionId}). Rozpoczynam nasłuchiwanie.");
+            
             _ = ReceiveLoop(peer); //nasłuchuje w tle dla tego połaczenia
-            await SendMessage(newConnection, MessageType.QUERY_PEERS); //pytam o listę peerów aby rozszerzyć sieć
+            await SendMessage(client, MessageType.QUERY_PEERS); //pytam o listę peerów aby rozszerzyć sieć
 
         }
         catch (Exception ex) 
@@ -131,6 +132,18 @@ public partial class Node
         }
     }
 
+    public async Task BroadcastNewTransaction(ITransaction newTransaction)
+    {
+        var transactionJson = JsonSerializer.Serialize(newTransaction);
+        foreach (var connection in ActivePeerConnections.Values)
+        {
+            if (connection.WebSocket.State == WebSocketState.Open)
+            {
+                await SendMessage(connection.WebSocket, MessageType.NEW_TRANSACTION, transactionJson);
+            }
+        }
+    }
+
     public async Task BroadcastQueryChain()
     {
         foreach (var connection in ActivePeerConnections.Values)
@@ -171,6 +184,58 @@ public partial class Node
         if (receivedBlock is null) return false;
         LocalChain.Add(receivedBlock);
         return true;
+    }
+
+    public event Action<ITransaction>? OnTransactionAdded;
+    public bool AddTransaction(ITransaction? transaction)
+    {
+        lock (_mempoolLock)
+        {
+            if (transaction is null) return false;
+            if (PendingTransactions.Any(t => t.Id == transaction.Id))
+            {
+                this.WriteNodeMessage($"[Mempool] Odrzucono transakcję ID: {transaction.Id} - jest duplikatem.");
+                return false; // Transakcja już istnieje w mempoolu
+            }
+            PendingTransactions.Add(transaction);
+            OnTransactionAdded?.Invoke(transaction);
+            this.WriteNodeMessage($"Dodano nową transakcję do mempoola. Łączna liczba transakcji: {PendingTransactions.Count}");
+            return true;
+        }
+    }
+
+    public async Task MinePendingTransactionsAsync()
+    {
+        Block newBlock;
+        List<ITransaction> transactionsToMine;
+
+        lock (_mempoolLock)
+        {
+            if (!PendingTransactions.Any())
+            {
+                this.WriteNodeMessage("Brak transakcji do wykopania.");
+                return;
+            }
+            // Kopiowanie transakcji do nowego bloku
+            transactionsToMine = new List<ITransaction>(PendingTransactions);
+
+            using var memoryStream = new MemoryStream();
+            foreach (var tx in transactionsToMine)
+            {
+                var txJson = JsonSerializer.SerializeToUtf8Bytes(tx);
+                memoryStream.Write(txJson, 0, txJson.Length);
+            }
+            newBlock = new Block(memoryStream.ToArray());
+            newBlock.PreviousHash = LocalChain.Items.Last().Hash;
+            newBlock.Hash = newBlock.MineHash(LocalChain.Difficulty);
+
+            // Dodaj nowy blok do swojego łańcucha
+            LocalChain.Add(newBlock);
+            PendingTransactions.Clear();
+            this.WriteNodeMessage("Wydobyto nowy blok i dodano do łańcucha.");
+        }
+
+        await BroadcastNewBlock(newBlock);
     }
 
     public async Task HandleIncomingConnection(WebSocket webSocket, IPAddress? remoteIpAddress)

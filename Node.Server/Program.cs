@@ -1,10 +1,10 @@
 using BuildingBlocks.Model;
-using System.Net;
+using Node.Server.BackgroundServices;
 using System.Net.WebSockets;
 
 var builder = WebApplication.CreateBuilder(args);
 var seedPeers = new List<string> {
-    "ws://localhost:5001/ws", 
+    "ws://localhost:5000/ws", 
     "ws://localhost:5002/ws"
 };
 
@@ -21,12 +21,15 @@ var myNode = new BuildingBlocks.Model.Node(localChain, nodePort);
 // Add services to the container.
 builder.WebHost.UseUrls($"http://localhost:{nodePort}");
 builder.Services.AddSingleton(myNode); // Dodanie obiektu Node jako Singleton, aby by³ dostêpny w ca³ej aplikacji
+builder.Services.AddHostedService<TransactionGeneratorService>();
+builder.Services.AddHostedService<MiningService>();
+
 var app = builder.Build();
 app.UseWebSockets();
 
 app.Use(async (context, next) =>
 {
-    var node = context.RequestServices.GetRequiredService<Node>();
+    var node = context.RequestServices.GetRequiredService<BuildingBlocks.Model.Node>();
     if (context.Request.Path == "/ws")
     {
         if (context.WebSockets.IsWebSocketRequest)

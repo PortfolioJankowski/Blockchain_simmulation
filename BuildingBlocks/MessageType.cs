@@ -6,5 +6,6 @@ public enum MessageType
     RESPONSE_CHAIN, 
     RESPONSE_BLOCK,
     QUERY_PEERS,
-    RESPONSE_PEERS
+    RESPONSE_PEERS,
+    NEW_TRANSACTION,
 }
